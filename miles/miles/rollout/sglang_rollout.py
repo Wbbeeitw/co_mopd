@@ -168,7 +168,10 @@ async def generate(args: Namespace, sample: Sample, sampling_params: dict[str, A
         if not sample.tokens:  # Initialize sample.tokens for the first turn
             sample.tokens = prompt_ids
 
+    from miles.utils.reuse_trace import trace
+    started = time.monotonic()
     output = await post(url, payload)
+    trace("generate", started, index=sample.index)
 
     if args.use_miles_router and "RadixTreeMiddleware" in args.miles_router_middleware_paths:
         from miles.router.middleware_hub.radix_tree_middleware import postprocess_sample_with_radix_tree
@@ -446,6 +449,8 @@ async def generate_rollout_async(
         all_data, key=lambda group: group[0][0].index if isinstance(group[0], list) else group[0].index
     )
 
+    from miles.utils.reuse_trace import prompts
+    prompts(rollout_id, data)
     # reset the global state to prevent effects on the next rollout or eval.
     state.reset()
     if args.rollout_sample_filter_path is not None:

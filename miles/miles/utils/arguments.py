@@ -610,6 +610,14 @@ def get_miles_extra_args_provider(add_custom_arguments=None):
             # `rollout_batch_size * n_samples_per_prompt`.
             reset_arg(parser, "--global-batch-size", type=int, default=None)
             parser.add_argument(
+                "--ppo-epochs", type=int, default=1,
+                help="Full passes over one frozen FSDP rollout batch per generation.",
+            )
+            parser.add_argument(
+                "--refresh-opd-advantage", action="store_true",
+                help="Label OPD only: refresh detached teacher minus current logp, retaining the rollout PPO denominator.",
+            )
+            parser.add_argument(
                 "--num-steps-per-rollout",
                 type=int,
                 default=None,
@@ -1731,6 +1739,16 @@ def _resolve_eval_datasets(args) -> list[EvalDatasetConfig]:
 
 
 def miles_validate_args(args):
+    if args.ppo_epochs < 1:
+        raise ValueError("--ppo-epochs must be >= 1")
+    if args.ppo_epochs != 1 and args.train_backend != "fsdp":
+        raise ValueError("--ppo-epochs > 1 is supported only by FSDP")
+    if getattr(args, "refresh_opd_advantage", False):
+        if (args.train_backend != "fsdp" or args.advantage_estimator != "on_policy_distillation"
+                or any(getattr(args, k, False) for k in (
+                    "use_rollout_logprobs", "normalize_advantages", "use_opsm",
+                    "use_opd_margin_shift", "use_opd_margin_mask_greedy", "use_teacher_student_logprob_clip"))):
+            raise ValueError("--refresh-opd-advantage expects vanilla FSDP label OPD with recomputed old logp")
     args.eval_datasets = _resolve_eval_datasets(args)
 
     if args.chat_template_path == "autofix":

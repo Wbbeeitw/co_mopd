@@ -49,9 +49,12 @@ async def get_reward(args: Namespace, sample: Sample, **kwargs) -> dict[str]:
         try:
             async with session_manager.inflight_sem:
                 session = await session_manager.get_session()
+                from miles.utils.reuse_trace import trace
+                started = time.monotonic()
                 async with session.post(url, json=payload) as resp:
                     resp.raise_for_status()
                     res = await resp.json()
+                    trace("teacher", started, index=sample.index, url=url)
                     # input_token_logprobs 是 teacher 对整个输入序列（prompt + response）的每个 token 的 logps
                     # res 结构示例：
                     # {

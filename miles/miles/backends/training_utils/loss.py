@@ -414,6 +414,10 @@ def compute_advantages_and_returns(args: Namespace, parallel_state: ParallelStat
 
         # DN-MOPD and its controls (Uni_OPD_utils.mopd_hook, adv_norm): every response's advantage is multiplied by
         # its domain's multiplier, computed once per rollout batch by the hook and carried here per sample.
+        if getattr(args, "refresh_opd_advantage", False) and any(
+            rollout_data.get(k) is not None for k in ("dn_adv_scale", "inject_adv_const")
+        ):
+            raise ValueError("Refreshing label OPD is incompatible with domain scaling or teacher injection")
         advantages = apply_dn_adv_scale(advantages, rollout_data.get("dn_adv_scale", None))
         # Annealed teacher-trajectory injection (Uni_OPD_utils.mopd_hook, inject_*): an injected sample's advantage
         # is the constant c(t) on every token; 0.0 marks a sample whose advantage is unchanged.
@@ -552,6 +556,22 @@ def icepop_function(
     return pg_loss, loss_masks, metrics
 
 
+@torch.no_grad()
+def refresh_opd_advantage(teacher, current, frozen, reduce):
+    # Inputs are response-only, flattened in the same microbatch order as PPO.
+    if teacher.shape != current.shape or current.shape != frozen.shape:
+        raise ValueError(f"unaligned OPD tensors: {teacher.shape}, {current.shape}, {frozen.shape}")
+    valid = teacher != TEACHER_LOGP_FAILED_SENTINEL
+    fresh = torch.where(valid, teacher.float() - current.float(), 0.0)
+    stats = {
+        "adv_frozen_abs": reduce(frozen.abs()),
+        "adv_fresh_abs": reduce(fresh.abs()),
+        "adv_refresh_mae": reduce((fresh - frozen).abs()),
+        "adv_sign_flip_frac": reduce(((fresh * frozen) < 0).float()),
+    }
+    return fresh, stats
+
+
 def _build_teacher_failed_mask(teacher_log_probs_cat: torch.Tensor) -> torch.Tensor:
     """检测 teacher_log_probs 中的哨兵值 (-100)，返回有效位置的 float mask。
 
@@ -683,6 +703,11 @@ def policy_loss_function(
         log_probs = torch.cat(log_probs, dim=0)
         ppo_kl = old_log_probs - log_probs
 
+    refresh_metrics = {}
+    if getattr(args, "refresh_opd_advantage", False):
+        advantages, refresh_metrics = refresh_opd_advantage(
+            torch.cat(batch["teacher_log_probs"], dim=0), log_probs, advantages, sum_of_sample_mean
+        )
     pg_loss, pg_clipfrac = compute_policy_loss(ppo_kl, advantages, args.eps_clip, args.eps_clip_high)
 
     if args.use_opsm:
@@ -803,6 +828,12 @@ def policy_loss_function(
 
     pg_loss = pg_loss_reducer(pg_loss)
     pg_clipfrac = sum_of_sample_mean(pg_clipfrac)
+    # Non-negative K3 and |ratio-1| complement the signed Monte Carlo log-ratio.
+    if getattr(args, "ppo_epochs", 1) > 1:
+        with torch.no_grad():
+            ratio_delta = torch.expm1(-ppo_kl.detach().float())
+            ratio_mae = sum_of_sample_mean(ratio_delta.abs())
+            kl_k3 = sum_of_sample_mean(ratio_delta + ppo_kl.detach().float())
     ppo_kl = sum_of_sample_mean(ppo_kl)
 
     # entropy loss
@@ -845,6 +876,9 @@ def policy_loss_function(
         "ppo_kl": ppo_kl.clone().detach(),
     }
 
+    if getattr(args, "ppo_epochs", 1) > 1:
+        reported_loss.update(ratio_mae=ratio_mae, ppo_kl_k3=kl_k3)
+    reported_loss.update(refresh_metrics)
     if train_rollout_logprob_abs_diff is not None:
         reported_loss["train_rollout_logprob_abs_diff"] = train_rollout_logprob_abs_diff.clone().detach()
 

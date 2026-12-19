@@ -2,6 +2,8 @@
 # teacher_log_probs is passed to the loss micro-batches (the on-policy-distillation loss reads it);
 # _no_split_modules may be a set under transformers 5.
 import logging
+import time
+from miles.utils.reuse_trace import trace
 import os
 import random
 from argparse import Namespace
@@ -441,77 +443,88 @@ class FSDPTrainRayActor(TrainRayActor):
         log_rollout_data(rollout_id, self.args, rollout_data, self.parallel_state)
 
         with timer("actor_train"):
-            data_iterator.reset()
-            num_steps_per_rollout = len(num_microbatches)
+            base_steps = len(num_microbatches)
+            num_steps_per_rollout = base_steps * self.args.ppo_epochs
+            for ppo_epoch in range(self.args.ppo_epochs):
+                data_iterator.reset()
+                for local_step_id in range(base_steps):
+                    step_id = ppo_epoch * base_steps + local_step_id
+                    started = time.monotonic()
+                    self.optimizer.zero_grad(set_to_none=True)
 
-            for step_id in range(num_steps_per_rollout):
-                self.optimizer.zero_grad(set_to_none=True)
+                    losses_reduced = []
+                    for _ in self.prof.iterate_train_actor(
+                        tqdm(range(num_microbatches[local_step_id]), desc="actor_train", disable=dist.get_rank() != 0)
+                    ):
+                        batch = get_batch(
+                            data_iterator,
+                            [
+                                "tokens",
+                                "loss_masks",
+                                "multimodal_train_inputs",
+                                "total_lengths",
+                                "response_lengths",
+                                "max_seq_lens",
+                                "log_probs",
+                                "advantages",
+                                "returns",
+                                "ref_log_probs",
+                                "rollout_log_probs",
+                                "teacher_log_probs",
+                            ],
+                            self.parallel_state,
+                            self.args.data_pad_size_multiplier,
+                            self.args.qkv_format,
+                            get_position_ids=True,
+                        )
 
-                losses_reduced = []
-                for _ in self.prof.iterate_train_actor(
-                    tqdm(range(num_microbatches[step_id]), desc="actor_train", disable=dist.get_rank() != 0)
-                ):
-                    batch = get_batch(
-                        data_iterator,
-                        [
-                            "tokens",
-                            "loss_masks",
-                            "multimodal_train_inputs",
-                            "total_lengths",
-                            "response_lengths",
-                            "max_seq_lens",
-                            "log_probs",
-                            "advantages",
-                            "returns",
-                            "ref_log_probs",
-                            "rollout_log_probs",
-                            "teacher_log_probs",
-                        ],
-                        self.parallel_state,
-                        self.args.data_pad_size_multiplier,
-                        self.args.qkv_format,
-                        get_position_ids=True,
-                    )
+                        log_dict = self._train_step(
+                            batch=batch,
+                            step_id=step_id,
+                            num_microbatches=num_microbatches[local_step_id],
+                        )
+                        losses_reduced.append(log_dict)
 
-                    log_dict = self._train_step(
-                        batch=batch,
-                        step_id=step_id,
-                        num_microbatches=num_microbatches[step_id],
-                    )
-                    losses_reduced.append(log_dict)
+                    grad_norm = torch.nn.utils.clip_grad_norm_(self.model.parameters(), self.args.clip_grad)
+                    grad_norm = grad_norm.full_tensor().item()
 
-                grad_norm = torch.nn.utils.clip_grad_norm_(self.model.parameters(), self.args.clip_grad)
-                grad_norm = grad_norm.full_tensor().item()
+                    lr_used = self.optimizer.param_groups[0]["lr"]
+                    self.optimizer.step()
+                    self.lr_scheduler.step()
+                    self.global_step = self.lr_scheduler.last_epoch
+                    self.micro_step += num_microbatches[local_step_id]
 
-                self.optimizer.step()
-                self.lr_scheduler.step()
+                    if self.args.ci_test:
+                        check_grad_norm(
+                            args=self.args,
+                            grad_norm=grad_norm,
+                            rollout_id=rollout_id,
+                            step_id=step_id,
+                            role="actor",
+                            rank=self.parallel_state.dp_cp_rank,
+                        )
 
-                if self.args.ci_test:
-                    check_grad_norm(
+                    loss_dict = aggregate_train_losses(losses_reduced, self.parallel_state)
+
+                    extra_metrics = {
+                        "lr_used": lr_used, "rollout_id": rollout_id, "ppo_epoch": ppo_epoch + 1,
+                        "optimizer_step": self.lr_scheduler.last_epoch,
+                    }
+                    for param_group_id, param_group in enumerate(self.optimizer.param_groups):
+                        extra_metrics[f"lr-pg_{param_group_id}"] = param_group["lr"]
+
+                    metrics = log_train_step(
                         args=self.args,
+                        loss_dict=loss_dict,
                         grad_norm=grad_norm,
                         rollout_id=rollout_id,
                         step_id=step_id,
+                        num_steps_per_rollout=num_steps_per_rollout,
                         role="actor",
-                        rank=self.parallel_state.dp_cp_rank,
+                        extra_metrics=extra_metrics,
                     )
-
-                loss_dict = aggregate_train_losses(losses_reduced, self.parallel_state)
-
-                extra_metrics = {}
-                for param_group_id, param_group in enumerate(self.optimizer.param_groups):
-                    extra_metrics[f"lr-pg_{param_group_id}"] = param_group["lr"]
-
-                log_train_step(
-                    args=self.args,
-                    loss_dict=loss_dict,
-                    grad_norm=grad_norm,
-                    rollout_id=rollout_id,
-                    step_id=step_id,
-                    num_steps_per_rollout=num_steps_per_rollout,
-                    role="actor",
-                    extra_metrics=extra_metrics,
-                )
+                    if dist.get_rank() == 0:
+                        trace("update", started, metrics=metrics)
 
         self.prof.step(rollout_id=rollout_id)
 

@@ -121,5 +121,5 @@ def has_repetition(text: str):
 
 def compute_rollout_step(args, rollout_id):
     if args.wandb_always_use_train_step:
-        return rollout_id * args.rollout_batch_size * args.n_samples_per_prompt // args.global_batch_size
+        return (rollout_id * args.rollout_batch_size * args.n_samples_per_prompt // args.global_batch_size) * getattr(args, "ppo_epochs", 1)
     return rollout_id

@@ -1,3 +1,5 @@
+import time
+from miles.utils.reuse_trace import trace
 import ray
 from sglang.srt.constants import GPU_MEMORY_TYPE_CUDA_GRAPH, GPU_MEMORY_TYPE_KV_CACHE, GPU_MEMORY_TYPE_WEIGHTS
 
@@ -68,7 +70,9 @@ def train(args):
         if args.eval_interval is not None and rollout_id == 0 and not args.skip_eval_before_train:
             ray.get(rollout_manager.eval.remote(rollout_id))
 
+        started = time.monotonic()
         rollout_data_ref = ray.get(rollout_manager.generate.remote(rollout_id))
+        trace("rollout", started, rollout=rollout_id)
 
         if args.offload_rollout:
             offload_tags = [GPU_MEMORY_TYPE_CUDA_GRAPH]
@@ -87,7 +91,9 @@ def train(args):
             ray.get(actor_model.async_train(rollout_id, rollout_data_ref))
 
         if should_run_periodic_action(rollout_id, args.save_interval, num_rollout_per_epoch, args.num_rollout):
+            started = time.monotonic()
             save(rollout_id)
+            trace("save", started, rollout=rollout_id)
 
         offload_train()
         if args.offload_rollout:

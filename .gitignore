@@ -81,3 +81,6 @@ hf_token*
 *~
 .DS_Store
 Thumbs.db
+
+/outputs_4b_u64_reuse/
+/outputs_4b_u64_refresh/

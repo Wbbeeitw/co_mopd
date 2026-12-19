@@ -1,6 +1,7 @@
 # Modified by the DN-MOPD authors (2026): the per-sample DN-MOPD multiplier (dn_adv_scale) and annealed-injection
 # constant (inject_adv_const) set by Uni_OPD_utils.mopd_hook are carried into the training data.
 import itertools
+import os
 import logging
 import multiprocessing
 import random
@@ -653,7 +654,7 @@ def _allocate_rollout_engine_addr_and_ports_normal(*, args, num_engines, rollout
         def get_addr_and_ports(engine):
             # use small ports to prevent ephemeral port between 32768 and 65536.
             # also, ray uses port 10002-19999, thus we avoid near-10002 to avoid racing condition
-            start_port = 15000
+            start_port = int(os.environ.get("MILES_ENGINE_START_PORT", "15000"))
 
             def port(consecutive=1):
                 nonlocal start_port
